@@ -1,0 +1,936 @@
+#!/usr/bin/env python3
+"""No-Wick Telegram alert bot.
+
+Two data sources, same signal logic:
+  mt5   -> reads closed candles from a running MetaTrader 5 terminal (Windows, local)
+  oanda -> reads closed candles from OANDA v20 REST API (practice/live token, cloud friendly)
+
+Signal (from "NO WICK STRATEGY"):
+  bullish: close > open and open == low   (no lower wick)
+  bearish: close < open and open == high  (no upper wick)
+"""
+
+import argparse
+import json
+import logging
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+LOG = logging.getLogger("nowick")
+
+PRIMARY_PAIRS = ["CAD/JPY", "USD/CHF", "USD/JPY", "AUD/USD", "GBP/USD"]
+SECONDARY_PAIRS = ["AUD/CAD", "USD/CAD", "AUD/JPY", "GBP/JPY", "EUR/USD"]
+DEFAULT_PAIRS = PRIMARY_PAIRS + SECONDARY_PAIRS
+
+TF_SECONDS = {"M15": 15 * 60, "M30": 30 * 60, "H1": 3600, "H4": 4 * 3600, "D1": 24 * 3600}
+OANDA_GRANULARITY = {"M15": "M15", "M30": "M30", "H1": "H1", "H4": "H4", "D1": "D"}
+
+NY_TZ = ZoneInfo("America/New_York")
+JAKARTA_TZ = ZoneInfo("Asia/Jakarta")
+
+KEY_ENABLED = "_enabled"
+KEY_ZONE_ALERT_DATE = "_zone_alert_date"
+KEY_WATCHLIST = "_watchlist"
+KEY_MT5_OFFSET_HOURS = "_mt5_server_offset_hours"
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Config:
+    telegram_token: str
+    telegram_chat_id: str
+    source: str
+    timeframe: str
+    pairs: list
+    mt5_symbol_suffix: str
+    oanda_token: str
+    oanda_env: str
+    skip_no_trade_zone: bool
+    zone_start: str
+    zone_end: str
+    wick_tolerance_pips: float
+    sl_pips: float
+    poll_seconds: float
+    state_file: str
+
+
+def load_dotenv(path: Path):
+    if not path.exists():
+        return
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        os.environ.setdefault(key, value)
+
+
+def _env(name, default=None):
+    value = os.environ.get(name)
+    if value is None or value.strip() == "":
+        return default
+    return value.strip()
+
+
+def _env_bool(name, default):
+    value = _env(name)
+    if value is None:
+        return default
+    return value.lower() in ("1", "true", "yes", "on", "ya")
+
+
+def _env_float(name, default):
+    value = _env(name)
+    if value is None:
+        return default
+    return float(value)
+
+
+_PAIR_RE = re.compile(r"^[A-Z]{3}/[A-Z]{3}$")
+
+
+def normalize_pair(text: str):
+    """'eurusd' -> 'EUR/USD'. Return None if invalid."""
+    pair = text.strip().upper().replace("_", "/").replace("-", "/")
+    if "/" not in pair and len(pair) == 6 and pair.isalpha():
+        pair = pair[:3] + "/" + pair[3:]
+    if _PAIR_RE.match(pair):
+        return pair
+    return None
+
+
+def load_config(args) -> Config:
+    source = (args.source or _env("SOURCE", "mt5")).lower()
+    if source not in ("mt5", "oanda"):
+        raise SystemExit("SOURCE harus 'mt5' atau 'oanda'")
+
+    timeframe = _env("TIMEFRAME", "M15").upper()
+    if timeframe not in TF_SECONDS:
+        raise SystemExit(f"TIMEFRAME tidak dikenal: {timeframe}. Pilih: {', '.join(TF_SECONDS)}")
+
+    pairs_env = _env("PAIRS")
+    pairs = []
+    if pairs_env:
+        for raw in pairs_env.split(","):
+            if not raw.strip():
+                continue
+            pair = normalize_pair(raw)
+            if pair is None:
+                raise SystemExit(f"Pair tidak valid di PAIRS: {raw.strip()} (contoh: EUR/USD)")
+            if pair not in pairs:
+                pairs.append(pair)
+    else:
+        pairs = list(DEFAULT_PAIRS)
+
+    return Config(
+        telegram_token=_env("TELEGRAM_BOT_TOKEN", ""),
+        telegram_chat_id=_env("TELEGRAM_CHAT_ID", ""),
+        source=source,
+        timeframe=timeframe,
+        pairs=pairs,
+        mt5_symbol_suffix=_env("MT5_SYMBOL_SUFFIX", ""),
+        oanda_token=_env("OANDA_API_TOKEN", ""),
+        oanda_env=_env("OANDA_ENV", "practice").lower(),
+        skip_no_trade_zone=_env_bool("SKIP_NO_TRADE_ZONE", True),
+        zone_start=_env("NO_TRADE_ZONE_START", "15:00"),
+        zone_end=_env("NO_TRADE_ZONE_END", "19:00"),
+        wick_tolerance_pips=_env_float("WICK_TOLERANCE_PIPS", 0.1),
+        sl_pips=_env_float("SL_PIPS", 30.6),
+        poll_seconds=_env_float("POLL_SECONDS", 20.0),
+        state_file=_env("STATE_FILE", "state.json"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Signal logic
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Candle:
+    pair: str
+    open_time: int  # true UTC epoch seconds
+    open: float
+    high: float
+    low: float
+    close: float
+
+
+def pip_size(pair: str) -> float:
+    p = pair.upper()
+    if "XAU" in p or "GOLD" in p:
+        return 0.1
+    if "XAG" in p or "SILVER" in p:
+        return 0.01
+    if p.endswith("JPY"):
+        return 0.01
+    return 0.0001
+
+
+def price_decimals(pip: float) -> int:
+    if pip >= 0.1:
+        return 2
+    if pip >= 0.01:
+        return 3
+    return 5
+
+
+def detect_signal(candle: Candle, tolerance: float):
+    """Return 'BULL', 'BEAR' or None. tolerance is in price units."""
+    if candle.close > candle.open and abs(candle.low - candle.open) <= tolerance:
+        return "BULL"
+    if candle.close < candle.open and abs(candle.high - candle.open) <= tolerance:
+        return "BEAR"
+    return None
+
+
+def _hhmm_to_minutes(text: str) -> int:
+    h, m = text.split(":")
+    return int(h) * 60 + int(m)
+
+
+def _zone_session(dt: datetime, start_min: int, end_min: int):
+    """Tanggal sesi zona (tanggal NY saat zona mulai), atau None jika di luar zona."""
+    minutes = dt.hour * 60 + dt.minute
+    if start_min <= end_min:
+        if start_min <= minutes < end_min:
+            return dt.date().isoformat()
+        return None
+    if minutes >= start_min:
+        return dt.date().isoformat()
+    if minutes < end_min:
+        return (dt.date() - timedelta(days=1)).isoformat()
+    return None
+
+
+def in_no_trade_zone(open_time_utc: int, start_min: int, end_min: int) -> bool:
+    dt = datetime.fromtimestamp(open_time_utc, tz=timezone.utc).astimezone(NY_TZ)
+    return _zone_session(dt, start_min, end_min) is not None
+
+
+# ---------------------------------------------------------------------------
+# Telegram
+# ---------------------------------------------------------------------------
+
+def http_json(url, payload=None, headers=None, timeout=20):
+    hdrs = {"User-Agent": "nowick-bot/1.0", "Accept": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    body = None
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=hdrs, method="POST" if body is not None else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:500]
+        raise RuntimeError(f"HTTP {exc.code}: {detail}") from None
+
+
+class Telegram:
+    def __init__(self, token: str, chat_id: str):
+        self.url = f"https://api.telegram.org/bot{token}/sendMessage"
+        self.chat_id = chat_id
+
+    def send(self, text: str):
+        result = http_json(self.url, {
+            "chat_id": self.chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        })
+        if not result.get("ok"):
+            raise RuntimeError(f"Telegram error: {result}")
+
+
+def format_signal(signal, pair, timeframe, candle: Candle, cfg: Config, source_label: str) -> str:
+    pip = pip_size(pair)
+    dec = price_decimals(pip)
+    entry = candle.close
+    if signal == "BULL":
+        side, emoji = "BULLISH - buy", "\U0001F7E2"
+        stop = entry - cfg.sl_pips * pip
+    else:
+        side, emoji = "BEARISH - sell", "\U0001F534"
+        stop = entry + cfg.sl_pips * pip
+
+    if pair in PRIMARY_PAIRS:
+        tag = "primary"
+    elif pair in SECONDARY_PAIRS:
+        tag = "secondary"
+    else:
+        tag = "custom"
+
+    t_utc = datetime.fromtimestamp(candle.open_time, tz=timezone.utc)
+    t_wib = t_utc.astimezone(JAKARTA_TZ)
+    return "\n".join([
+        f"{emoji} <b>NO-WICK {signal}</b>",
+        f"Pair: <b>{pair}</b> ({tag})",
+        f"Direction: <b>{side}</b>",
+        f"Timeframe: {timeframe}",
+        f"Entry (close): <code>{entry:.{dec}f}</code>",
+        f"Stop loss ({cfg.sl_pips} pips): <code>{stop:.{dec}f}</code>",
+        f"Candle: {t_utc:%Y-%m-%d %H:%M} UTC / {t_wib:%H:%M} WIB",
+        f"Source: {source_label}",
+    ])
+
+
+def format_zone_alert(cfg: Config, now_utc: float) -> str:
+    t_utc = datetime.fromtimestamp(now_utc, tz=timezone.utc)
+    ny = t_utc.astimezone(NY_TZ)
+    wib = t_utc.astimezone(JAKARTA_TZ)
+    lines = [
+        "\U0001F6AB <b>Masuk No Trading Zone</b>",
+        f"Zona: {cfg.zone_start}-{cfg.zone_end} New York",
+        f"Sekarang: {ny:%H:%M} NY / {wib:%H:%M} WIB",
+    ]
+    if cfg.skip_no_trade_zone:
+        lines.append("Sinyal no-wick dilewati sampai zona selesai.")
+    else:
+        lines.append("Sinyal no-wick tetap jalan (SKIP_NO_TRADE_ZONE=false).")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Dedup state
+# ---------------------------------------------------------------------------
+
+def _pg_url():
+    """URL database dari env, misal DATABASE_URL=... atau PG* variabel."""
+    url = _env("DATABASE_URL") or _env("POSTGRES_URL")
+    if url:
+        return url
+    host = _env("PGHOST") or _env("DB_HOST") or "localhost"
+    port = _env("PGPORT") or "5432"
+    name = _env("PGDATABASE") or _env("DB_NAME") or "postgres"
+    user = _env("PGUSER") or _env("DB_USER") or "postgres"
+    password = _env("PGPASSWORD") or _env("DB_PASSWORD") or ""
+    return f"postgresql://{user}:{urllib.parse.quote(password, safe='')}@{host}:{port}/{name}"
+
+
+def _pg_dsn():
+    """URL database dari env, misal DATABASE_URL=... atau PG* variabel."""
+    url = _env("DATABASE_URL") or _env("POSTGRES_URL")
+    if url:
+        return url
+    host = _env("PGHOST") or _env("DB_HOST") or "localhost"
+    port = _env("PGPORT") or "5432"
+    name = _env("PGDATABASE") or _env("DB_NAME") or "postgres"
+    user = _env("PGUSER") or _env("DB_USER") or "postgres"
+    password = _env("PGPASSWORD") or _env("DB_PASSWORD") or ""
+    return f"postgresql://{user}:{urllib.parse.quote(password, safe='')}@{host}:{port}/{name}"
+
+
+class State:
+    def __init__(self, path: str):
+        self.path = Path(path)
+        self.data = {}
+        self.dirty = False
+        if self.path.exists():
+            try:
+                self.data = json.loads(self.path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                LOG.warning("state file rusak (%s), mulai dari kosong", exc)
+                self.data = {}
+
+    def get(self, key):
+        return self.data.get(key)
+
+    def set(self, key, value):
+        self.data[key] = value
+        self.dirty = True
+
+    def is_enabled(self) -> bool:
+        return bool(self.data.get(KEY_ENABLED, True))
+
+    def set_enabled(self, enabled: bool):
+        self.data[KEY_ENABLED] = bool(enabled)
+        self.dirty = True
+
+    def save(self):
+        if not self.dirty:
+            return
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(self.data, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, self.path)
+        self.dirty = False
+
+
+# ---------------------------------------------------------------------------
+# Telegram control commands
+# ---------------------------------------------------------------------------
+
+class PostgresState(State):
+    """State simpan di database. Dipakai saat paket host menghapus disk tiap deploy."""
+
+    def __init__(self, dsn: str):
+        super().__init__(":memory:")
+        self.dsn = dsn
+        self._conn = None
+        self._lock = threading.Lock()
+        self._connect()
+
+    def _connect(self):
+        try:
+            import psycopg
+        except ImportError:
+            raise SystemExit("Butuh psycopg: jalankan pip install 'psycopg[binary]'")
+        self._conn = psycopg.connect(self.dsn, autocommit=True)
+        with self._conn.cursor() as cur:
+            cur.execute("CREATE TABLE IF NOT EXISTS bot_state (id int PRIMARY KEY, data jsonb)")
+            cur.execute("INSERT INTO bot_state (id, data) VALUES (1, '{}'::jsonb) ON CONFLICT (id) DO NOTHING")
+        self.data = self._load()
+        self.dirty = False
+
+    def _load(self) -> dict:
+        with self._conn.cursor() as cur:
+            cur.execute("SELECT data FROM bot_state WHERE id = 1")
+            row = cur.fetchone()
+        return dict(row[0]) if row and row[0] else {}
+
+    def get(self, key):
+        return self.data.get(key)
+
+    def set(self, key, value):
+        self.data[key] = value
+        self.dirty = True
+
+    def save(self):
+        if not self.dirty:
+            return
+        with self._lock:
+            with self._conn.cursor() as cur:
+                cur.execute("UPDATE bot_state SET data = %s::jsonb WHERE id = 1", (json.dumps(self.data),))
+        self.dirty = False
+
+
+class TelegramControl:
+    """Baca perintah /on, /off, /watchlist, /add, /remove dari Telegram."""
+
+    def __init__(self, cfg: Config, state: State, telegram: Telegram, source, bot_name: str):
+        self.cfg = cfg
+        self.state = state
+        self.telegram = telegram
+        self.source = source
+        self.bot_name = bot_name
+        self.url = f"https://api.telegram.org/bot{cfg.telegram_token}/getUpdates"
+        self.offset = None
+        self._last_error_log = 0.0
+
+    def poll(self):
+        params = {"timeout": "0", "allowed_updates": '["message"]'}
+        if self.offset is None:
+            params["offset"] = "-1"
+            params["limit"] = "1"
+        else:
+            params["offset"] = str(self.offset)
+        try:
+            data = http_json(f"{self.url}?{urllib.parse.urlencode(params)}")
+        except Exception as exc:
+            now = time.time()
+            if now - self._last_error_log >= 60:
+                LOG.warning("Gagal ambil perintah Telegram: %s", exc)
+                self._last_error_log = now
+            return
+        updates = data.get("result") or []
+        if self.offset is None:
+            # Lewati perintah lama yang belum diproses sebelum bot start.
+            for upd in updates:
+                if isinstance(upd, dict) and "update_id" in upd:
+                    self.offset = int(upd["update_id"]) + 1
+            if self.offset is None:
+                self.offset = 0
+            return
+        for upd in updates:
+            if not isinstance(upd, dict) or "update_id" not in upd:
+                continue
+            self.offset = int(upd["update_id"]) + 1
+            try:
+                reply = self.handle_update(upd)
+            except Exception as exc:
+                LOG.error("Gagal proses perintah Telegram: %s", exc)
+                continue
+            if reply:
+                try:
+                    self.telegram.send(reply)
+                except Exception as exc:
+                    LOG.error("Gagal kirim balasan Telegram: %s", exc)
+
+    def handle_update(self, update):
+        message = update.get("message")
+        if not isinstance(message, dict):
+            return None
+        chat = message.get("chat") or {}
+        if str(chat.get("id", "")) != str(self.cfg.telegram_chat_id):
+            LOG.warning("Perintah dari chat %s diabaikan (bukan TELEGRAM_CHAT_ID)", chat.get("id"))
+            return None
+        text = (message.get("text") or "").strip()
+        if not text.startswith("/"):
+            return None
+        parts = text.split()
+        command = parts[0][1:].split("@", 1)[0].lower()
+        arg = parts[1] if len(parts) > 1 else ""
+        return self.handle_command(command, arg)
+
+    def handle_command(self, command, arg):
+        if command == "on":
+            self.state.set_enabled(True)
+            self.state.save()
+            return "\u2705 Bot <b>ON</b>. Alert akan dikirim."
+        if command == "off":
+            self.state.set_enabled(False)
+            self.state.save()
+            return "\U0001F6D1 Bot <b>OFF</b>. Alert tidak dikirim. Ketik /on untuk aktifkan lagi."
+        if command == "status":
+            return self.status_text()
+        if command in ("watchlist", "pairs"):
+            return self.watchlist_text()
+        if command == "add":
+            pair = normalize_pair(arg)
+            if pair is None:
+                return "Format pair salah. Contoh: /add EUR/USD"
+            if pair in self.cfg.pairs:
+                return f"Pair <b>{pair}</b> sudah ada di watchlist."
+            self.cfg.pairs.append(pair)
+            self._save_watchlist()
+            return (f"Pair ditambahkan: <b>{pair}</b>\n"
+                    f"Watchlist ({len(self.cfg.pairs)}): {', '.join(self.cfg.pairs)}")
+        if command in ("remove", "del", "rm"):
+            pair = normalize_pair(arg)
+            if pair is None:
+                return "Format pair salah. Contoh: /remove EUR/USD"
+            if pair not in self.cfg.pairs:
+                return f"Pair <b>{pair}</b> tidak ada di watchlist."
+            self.cfg.pairs.remove(pair)
+            self._save_watchlist()
+            if not self.cfg.pairs:
+                return f"Pair dihapus: <b>{pair}</b>\nWatchlist kosong. Tambah dengan /add PAIR."
+            return (f"Pair dihapus: <b>{pair}</b>\n"
+                    f"Watchlist ({len(self.cfg.pairs)}): {', '.join(self.cfg.pairs)}")
+        if command in ("help", "start"):
+            return self.help_text()
+        return "Perintah tidak dikenal. Ketik /help."
+
+    def _save_watchlist(self):
+        self.state.set(KEY_WATCHLIST, list(self.cfg.pairs))
+        self.state.save()
+
+    def watchlist_text(self):
+        if not self.cfg.pairs:
+            return "Watchlist kosong. Tambah dengan /add PAIR."
+        return (f"\U0001F4CB <b>Watchlist ({len(self.cfg.pairs)})</b>\n"
+                + ", ".join(self.cfg.pairs))
+
+    def status_text(self):
+        zone_start = _hhmm_to_minutes(self.cfg.zone_start)
+        zone_end = _hhmm_to_minutes(self.cfg.zone_end)
+        inside = in_no_trade_zone(int(time.time()), zone_start, zone_end)
+        zone_now = "sedang di dalam" if inside else "di luar"
+        status = "ON" if self.state.is_enabled() else "OFF"
+        lines = [
+            f"\U0001F916 <b>{self.bot_name}</b>",
+            f"Status: <b>{status}</b>",
+            f"Sumber: {self.source.label()}",
+        ]
+        if hasattr(self.source, "offset_label"):
+            lines.append(f"Offset jam server: {self.source.offset_label()}")
+        lines.extend([
+            f"Timeframe: {self.cfg.timeframe}",
+            f"No Trading Zone: {self.cfg.zone_start}-{self.cfg.zone_end} NY ({zone_now})",
+            f"Watchlist ({len(self.cfg.pairs)}): {', '.join(self.cfg.pairs) or '-'}",
+        ])
+        return "\n".join(lines)
+
+    def help_text(self):
+        lines = [
+            f"\U0001F916 <b>{self.bot_name}</b>",
+            "Perintah:",
+            "/on - aktifkan alert",
+            "/off - matikan alert",
+            "/status - cek status bot",
+            "/watchlist - lihat daftar pair",
+            "/add EUR/USD - tambah pair",
+            "/remove EUR/USD - hapus pair",
+        ]
+        return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Data sources
+# ---------------------------------------------------------------------------
+
+_RFC3339_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$")
+
+
+def parse_rfc3339(text: str) -> int:
+    match = _RFC3339_RE.match(text)
+    if not match:
+        raise ValueError(f"bad RFC3339 time: {text}")
+    base, frac, tz = match.groups()
+    frac = (frac or "0")[:6].ljust(6, "0")
+    tz = "+00:00" if tz == "Z" else tz
+    return int(datetime.fromisoformat(f"{base}.{frac}{tz}").timestamp())
+
+
+class OandaSource:
+    def __init__(self, cfg: Config):
+        if not cfg.oanda_token:
+            raise SystemExit("OANDA_API_TOKEN belum di-set di .env")
+        if cfg.oanda_env not in ("practice", "live"):
+            raise SystemExit("OANDA_ENV harus 'practice' atau 'live'")
+        self.cfg = cfg
+        self.base = "https://api-fxpractice.oanda.com" if cfg.oanda_env == "practice" else "https://api-fxtrade.oanda.com"
+
+    def label(self) -> str:
+        return f"OANDA ({self.cfg.oanda_env})"
+
+    def fetch_closed(self, pair: str, timeframe: str):
+        instrument = pair.replace("/", "_")
+        url = (f"{self.base}/v3/instruments/{instrument}/candles"
+               f"?granularity={OANDA_GRANULARITY[timeframe]}&count=3&price=M")
+        data = http_json(url, headers={"Authorization": f"Bearer {self.cfg.oanda_token}"})
+        complete = [c for c in data.get("candles", []) if c.get("complete")]
+        if not complete:
+            return None
+        c = complete[-1]
+        mid = c["mid"]
+        return Candle(
+            pair=pair,
+            open_time=parse_rfc3339(c["time"]),
+            open=float(mid["o"]),
+            high=float(mid["h"]),
+            low=float(mid["l"]),
+            close=float(mid["c"]),
+        )
+
+
+class Mt5Source:
+    OFFSET_FRESH_SECONDS = 120
+    OFFSET_ROUND_SECONDS = 900
+    OFFSET_RETRY_SECONDS = 20
+    OFFSET_RECHECK_SECONDS = 60
+    OFFSET_WARN_SECONDS = 300
+    OFFSET_MIN_SECONDS = -12 * 3600
+    OFFSET_MAX_SECONDS = 14 * 3600
+
+    def __init__(self, cfg: Config, state: State = None):
+        self.cfg = cfg
+        self.state = state
+        self._mt5 = None
+        self._tf = None
+        self._offset_seconds = None
+        self._offset_source = "auto"
+        self._last_detect_try = 0.0
+        self._last_offset_warn = 0.0
+        self._first_attempt_at = 0.0
+        self._seen_tick_ms = {}
+        saved = state.get(KEY_MT5_OFFSET_HOURS) if state is not None else None
+        if isinstance(saved, (int, float)):
+            self._offset_seconds = int(round(float(saved) * 3600))
+            self._offset_source = "state"
+
+    def label(self) -> str:
+        return "MT5"
+
+    def offset_label(self) -> str:
+        if self._offset_seconds is None:
+            return "UTC+0 (sementara, belum terdeteksi)"
+        hours = self._offset_seconds / 3600
+        if self._offset_source == "state":
+            return f"UTC{hours:+g} (otomatis, tersimpan)"
+        return f"UTC{hours:+g} (otomatis)"
+
+    def _connect(self):
+        try:
+            import MetaTrader5 as mt5
+        except ImportError:
+            raise SystemExit("Library MetaTrader5 belum terpasang. Jalankan: pip install MetaTrader5 (hanya Windows).")
+        if not mt5.initialize():
+            raise RuntimeError(f"MT5 initialize gagal: {mt5.last_error()}. Pastikan terminal MT5 terbuka dan sudah login.")
+        self._mt5 = mt5
+        self._tf = {
+            "M15": mt5.TIMEFRAME_M15,
+            "M30": mt5.TIMEFRAME_M30,
+            "H1": mt5.TIMEFRAME_H1,
+            "H4": mt5.TIMEFRAME_H4,
+            "D1": mt5.TIMEFRAME_D1,
+        }
+        LOG.info("Terhubung ke MT5 (versi %s)", mt5.version())
+        self._refresh_offset(force=True)
+
+    def _candidate_symbols(self):
+        symbols = []
+        for pair in self.cfg.pairs[:2]:
+            symbol = pair.replace("/", "") + self.cfg.mt5_symbol_suffix
+            if symbol not in symbols:
+                symbols.append(symbol)
+        fallback = "EURUSD" + self.cfg.mt5_symbol_suffix
+        if fallback not in symbols:
+            symbols.append(fallback)
+        return symbols
+
+    def _detect_offset(self):
+        """Offset server (detik) dari tick MT5. Butuh dua sampel dengan tick yang bergerak."""
+        mt5 = self._mt5
+        now_ms = time.time() * 1000
+        for symbol in self._candidate_symbols():
+            try:
+                if not mt5.symbol_select(symbol, True):
+                    continue
+                tick = mt5.symbol_info_tick(symbol)
+            except Exception:
+                continue
+            if tick is None:
+                continue
+            tick_ms = float(getattr(tick, "time_msc", 0) or 0)
+            if tick_ms <= 0:
+                tick_ms = float(getattr(tick, "time", 0) or 0) * 1000
+            if tick_ms <= 0:
+                continue
+            prev_tick_ms = self._seen_tick_ms.get(symbol)
+            self._seen_tick_ms[symbol] = tick_ms
+            raw_diff_ms = tick_ms - now_ms
+            offset = int(round(raw_diff_ms / 1000 / self.OFFSET_ROUND_SECONDS)) * self.OFFSET_ROUND_SECONDS
+            residual_ms = raw_diff_ms - offset * 1000
+            if abs(residual_ms) > self.OFFSET_FRESH_SECONDS * 1000:
+                continue
+            if not (self.OFFSET_MIN_SECONDS <= offset <= self.OFFSET_MAX_SECONDS):
+                continue
+            if prev_tick_ms is None or tick_ms <= prev_tick_ms:
+                # Tick belum bergerak (market tutup atau belum ada sampel kedua).
+                continue
+            return offset
+        return None
+
+    def _refresh_offset(self, force=False):
+        now = time.time()
+        if self._first_attempt_at == 0.0:
+            self._first_attempt_at = now
+        interval = self.OFFSET_RECHECK_SECONDS if self._offset_seconds is not None else self.OFFSET_RETRY_SECONDS
+        if not force and now - self._last_detect_try < interval:
+            return
+        self._last_detect_try = now
+        offset = self._detect_offset()
+        if offset is None:
+            if (self._offset_seconds is None and now - self._first_attempt_at >= 60
+                    and now - self._last_offset_warn >= self.OFFSET_WARN_SECONDS):
+                self._last_offset_warn = now
+                LOG.warning("Offset jam server MT5 belum bisa dideteksi (tick belum segar). Pakai sementara UTC+0.")
+            return
+        hours = offset / 3600
+        if self._offset_seconds != offset:
+            LOG.info("Offset jam server MT5 terdeteksi otomatis: UTC%+g (%g jam)", hours, hours)
+        elif self._offset_source != "auto":
+            LOG.info("Offset jam server MT5 dipakai: UTC%+g (%g jam)", hours, hours)
+        self._offset_seconds = offset
+        self._offset_source = "auto"
+        if self.state is not None and self.state.get(KEY_MT5_OFFSET_HOURS) != hours:
+            self.state.set(KEY_MT5_OFFSET_HOURS, hours)
+
+    def fetch_closed(self, pair: str, timeframe: str):
+        if self._mt5 is None:
+            self._connect()
+        self._refresh_offset()
+        mt5 = self._mt5
+        symbol = pair.replace("/", "") + self.cfg.mt5_symbol_suffix
+        if not mt5.symbol_select(symbol, True):
+            LOG.warning("Simbol %s tidak ada di MT5. Cek nama simbol di Market Watch.", symbol)
+            return None
+        # index 1 = candle terakhir yang sudah close (index 0 = candle yang masih jalan)
+        rates = mt5.copy_rates_from_pos(symbol, self._tf[timeframe], 1, 1)
+        if rates is None or len(rates) == 0:
+            LOG.warning("Data candle %s kosong: %s", symbol, mt5.last_error())
+            return None
+        r = rates[0]
+        raw_time = int(r["time"])  # waktu server broker
+        offset = self._offset_seconds if self._offset_seconds is not None else 0
+        return Candle(
+            pair=pair,
+            open_time=raw_time - offset,
+            open=float(r["open"]),
+            high=float(r["high"]),
+            low=float(r["low"]),
+            close=float(r["close"]),
+        )
+
+
+def make_source(cfg: Config, state: State = None):
+    return Mt5Source(cfg, state) if cfg.source == "mt5" else OandaSource(cfg)
+
+
+# ---------------------------------------------------------------------------
+# Bot loop
+# ---------------------------------------------------------------------------
+
+def check_once(source, cfg: Config, telegram, state: State, warmup: bool, dry_run: bool, enabled: bool = True) -> int:
+    now = time.time()
+    zone_start = _hhmm_to_minutes(cfg.zone_start)
+    zone_end = _hhmm_to_minutes(cfg.zone_end)
+    sent = 0
+
+    now_ny = datetime.fromtimestamp(now, tz=timezone.utc).astimezone(NY_TZ)
+    zone_session = _zone_session(now_ny, zone_start, zone_end)
+    if zone_session is not None and state.get(KEY_ZONE_ALERT_DATE) != zone_session:
+        if warmup:
+            state.set(KEY_ZONE_ALERT_DATE, zone_session)
+            LOG.info("Sedang di No Trading Zone; alert masuk tidak dikirim saat warm-up")
+        elif not enabled:
+            state.set(KEY_ZONE_ALERT_DATE, zone_session)
+            LOG.info("Masuk No Trading Zone, tapi bot OFF; alert tidak dikirim")
+        elif dry_run:
+            state.set(KEY_ZONE_ALERT_DATE, zone_session)
+            LOG.info("DRY RUN zone alert:\n%s", format_zone_alert(cfg, now))
+            sent += 1
+        else:
+            try:
+                telegram.send(format_zone_alert(cfg, now))
+            except Exception as exc:
+                LOG.error("Gagal kirim alert No Trading Zone: %s", exc)
+            else:
+                state.set(KEY_ZONE_ALERT_DATE, zone_session)
+                LOG.info("Alert No Trading Zone terkirim")
+                sent += 1
+
+    for pair in cfg.pairs:
+        key = f"{cfg.source}:{pair}:{cfg.timeframe}"
+        try:
+            candle = source.fetch_closed(pair, cfg.timeframe)
+        except Exception as exc:
+            LOG.warning("%s: gagal ambil candle: %s", pair, exc)
+            continue
+        if candle is None:
+            continue
+        if state.get(key) == candle.open_time:
+            continue
+        state.set(key, candle.open_time)
+
+        if warmup:
+            LOG.info("%s: warm-up, candle terakhir dicatat (tidak di-alert)", pair)
+            continue
+
+        age = now - (candle.open_time + TF_SECONDS[cfg.timeframe])
+        if age > 180:
+            LOG.info("%s: candle sudah lama ditutup (%.0f detik lalu), dilewati", pair, age)
+            continue
+
+        if cfg.skip_no_trade_zone and in_no_trade_zone(candle.open_time, zone_start, zone_end):
+            LOG.info("%s: candle di dalam No Trading Zone %s-%s NY, dilewati", pair, cfg.zone_start, cfg.zone_end)
+            continue
+
+        pip = pip_size(pair)
+        signal = detect_signal(candle, cfg.wick_tolerance_pips * pip)
+        if signal is None:
+            continue
+        if not enabled:
+            LOG.info("%s: sinyal %s terdeteksi tapi bot OFF, dilewati", pair, signal)
+            continue
+
+        text = format_signal(signal, pair, cfg.timeframe, candle, cfg, source.label())
+        if dry_run:
+            LOG.info("DRY RUN %s %s:\n%s", pair, signal, text)
+            sent += 1
+        else:
+            try:
+                telegram.send(text)
+            except Exception as exc:
+                LOG.error("%s: gagal kirim Telegram: %s", pair, exc)
+                continue
+            LOG.info("Alert terkirim: %s %s (%s)", pair, signal, cfg.timeframe)
+            sent += 1
+
+    state.save()
+    return sent
+
+
+def run(source=None, env_file=".env", default_state="state.json", bot_name="No-Wick Bot"):
+    parser = argparse.ArgumentParser(description=f"{bot_name}: No-Wick Telegram alert")
+    parser.add_argument("--source", choices=["mt5", "oanda"], default=source, help="timpa sumber data")
+    parser.add_argument("--once", action="store_true", help="cek sekali lalu keluar")
+    parser.add_argument("--dry-run", action="store_true", help="cetak sinyal ke log, jangan kirim ke Telegram")
+    parser.add_argument("--test-telegram", action="store_true", help="kirim pesan tes ke Telegram lalu keluar")
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    load_dotenv(Path(__file__).with_name(env_file))
+    if default_state:
+        os.environ.setdefault("STATE_FILE", str(Path(__file__).with_name(default_state)))
+    cfg = load_config(args)
+
+    telegram = None
+    if not args.dry_run or args.test_telegram:
+        if not cfg.telegram_token or not cfg.telegram_chat_id:
+            raise SystemExit(f"TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID harus di-set di {env_file}")
+        telegram = Telegram(cfg.telegram_token, cfg.telegram_chat_id)
+
+    if args.test_telegram:
+        telegram.send(f"Test OK: {bot_name} aktif.")
+        LOG.info("Pesan tes terkirim.")
+        return
+
+    use_pg = bool(_env("DATABASE_URL") or _env("POSTGRES_URL") or _env("PGHOST"))
+    if use_pg:
+        state = PostgresState(_pg_dsn())
+        LOG.info("State disimpan di database (%s)", cfg.source)
+    else:
+        state = State(cfg.state_file)
+    saved_watchlist = state.get(KEY_WATCHLIST)
+    if isinstance(saved_watchlist, list):
+        cfg.pairs = []
+        for item in saved_watchlist:
+            pair = normalize_pair(item) if isinstance(item, str) else None
+            if pair and pair not in cfg.pairs:
+                cfg.pairs.append(pair)
+        LOG.info("Watchlist dari file state dipakai (%d pair)", len(cfg.pairs))
+
+    source_obj = make_source(cfg, state)
+    control = None
+    if telegram is not None:
+        control = TelegramControl(cfg, state, telegram, source_obj, bot_name)
+
+    LOG.info("%s mulai: source=%s timeframe=%s pairs=%d enabled=%s skip_zone=%s state=%s",
+             bot_name, cfg.source, cfg.timeframe, len(cfg.pairs), state.is_enabled(),
+             cfg.skip_no_trade_zone, cfg.state_file)
+
+    warmup = True
+    last_check = 0.0
+    tick = min(2.0, max(0.2, cfg.poll_seconds))
+    try:
+        while True:
+            now = time.time()
+            if last_check == 0.0 or now - last_check >= cfg.poll_seconds:
+                last_check = now
+                try:
+                    check_once(source_obj, cfg, telegram, state, warmup=warmup, dry_run=args.dry_run, enabled=state.is_enabled())
+                    warmup = False
+                except SystemExit:
+                    raise
+                except Exception as exc:
+                    LOG.error("Error di loop: %s", exc)
+            if control is not None:
+                control.poll()
+            if args.once:
+                break
+            time.sleep(tick)
+    except KeyboardInterrupt:
+        LOG.info("Berhenti.")
+    finally:
+        state.save()
+
+
+if __name__ == "__main__":
+    run()

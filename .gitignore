@@ -1,0 +1,8 @@
+.env
+.env.mt5
+.env.cloud
+state*.json
+state*.json.tmp
+__pycache__/
+*.pyc
+.venv/
