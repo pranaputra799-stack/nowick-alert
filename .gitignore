@@ -1,6 +1,10 @@
 .env
 .env.mt5
 .env.cloud
+.env.mt5.example
+bot_mt5.py
+README_MT5.local.md
+NO WICK STRATEGY.docx
 state*.json
 state*.json.tmp
 __pycache__/
