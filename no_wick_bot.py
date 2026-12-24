@@ -39,6 +39,10 @@ JAKARTA_TZ = ZoneInfo("Asia/Jakarta")
 
 KEY_ENABLED = "_enabled"
 KEY_ZONE_ALERT_DATE = "_zone_alert_date"
+KEY_TRADING_HOURS_ALERT_DATE = "_trading_hours_alert_date"
+KEY_TRADING_HOURS_SESSION = "_trading_hours_session"
+KEY_TRADING_HOURS_ENDED = "_trading_hours_ended"
+KEY_TRADING_HOURS = "_trading_hours"
 KEY_WATCHLIST = "_watchlist"
 KEY_MT5_OFFSET_HOURS = "_mt5_server_offset_hours"
 
@@ -60,6 +64,9 @@ class Config:
     skip_no_trade_zone: bool
     zone_start: str
     zone_end: str
+    trading_hours_start: str
+    trading_hours_end: str
+    trading_hours_alert: bool
     wick_tolerance_pips: float
     sl_pips: float
     poll_seconds: float
@@ -148,6 +155,9 @@ def load_config(args) -> Config:
         skip_no_trade_zone=_env_bool("SKIP_NO_TRADE_ZONE", True),
         zone_start=_env("NO_TRADE_ZONE_START", "15:00"),
         zone_end=_env("NO_TRADE_ZONE_END", "19:00"),
+        trading_hours_start=_env("TRADING_HOURS_START", "19:00"),
+        trading_hours_end=_env("TRADING_HOURS_END", "22:00"),
+        trading_hours_alert=_env_bool("TRADING_HOURS_ALERT", True),
         wick_tolerance_pips=_env_float("WICK_TOLERANCE_PIPS", 0.1),
         sl_pips=_env_float("SL_PIPS", 30.6),
         poll_seconds=_env_float("POLL_SECONDS", 20.0),
@@ -303,6 +313,30 @@ def format_zone_alert(cfg: Config, now_utc: float) -> str:
         lines.append("Sinyal no-wick dilewati sampai zona selesai.")
     else:
         lines.append("Sinyal no-wick tetap jalan (SKIP_NO_TRADE_ZONE=false).")
+    return "\n".join(lines)
+
+
+def format_trading_hours_start(cfg: Config, now_utc: float) -> str:
+    t_utc = datetime.fromtimestamp(now_utc, tz=timezone.utc)
+    ny = t_utc.astimezone(NY_TZ)
+    wib = t_utc.astimezone(JAKARTA_TZ)
+    lines = [
+        "\U0001F7E2 <b>Jam Trading Dimulai</b>",
+        f"Jam trading: {cfg.trading_hours_start}-{cfg.trading_hours_end} New York",
+        f"Sekarang: {ny:%H:%M} NY / {wib:%H:%M} WIB",
+    ]
+    return "\n".join(lines)
+
+
+def format_trading_hours_end(cfg: Config, now_utc: float) -> str:
+    t_utc = datetime.fromtimestamp(now_utc, tz=timezone.utc)
+    ny = t_utc.astimezone(NY_TZ)
+    wib = t_utc.astimezone(JAKARTA_TZ)
+    lines = [
+        "\U0001F534 <b>Jam Trading Selesai</b>",
+        f"Jam trading: {cfg.trading_hours_start}-{cfg.trading_hours_end} New York",
+        f"Sekarang: {ny:%H:%M} NY / {wib:%H:%M} WIB",
+    ]
     return "\n".join(lines)
 
 
@@ -522,6 +556,10 @@ class TelegramControl:
                 return f"Pair dihapus: <b>{pair}</b>\nWatchlist kosong. Tambah dengan /add PAIR."
             return (f"Pair dihapus: <b>{pair}</b>\n"
                     f"Watchlist ({len(self.cfg.pairs)}): {', '.join(self.cfg.pairs)}")
+        if command in ("trading", "tradinghours"):
+            return self.trading_text()
+        if command in ("settrading", "settradinghours"):
+            return self.set_trading(arg)
         if command in ("help", "start"):
             return self.help_text()
         return "Perintah tidak dikenal. Ketik /help."
@@ -529,6 +567,47 @@ class TelegramControl:
     def _save_watchlist(self):
         self.state.set(KEY_WATCHLIST, list(self.cfg.pairs))
         self.state.save()
+
+    def _save_trading_hours(self):
+        self.state.set(KEY_TRADING_HOURS, {"start": self.cfg.trading_hours_start, "end": self.cfg.trading_hours_end})
+        self.state.save()
+
+    def trading_text(self):
+        start_min = _hhmm_to_minutes(self.cfg.trading_hours_start)
+        end_min = _hhmm_to_minutes(self.cfg.trading_hours_end)
+        now = time.time()
+        dt = datetime.fromtimestamp(now, tz=timezone.utc).astimezone(NY_TZ)
+        session = _zone_session(dt, start_min, end_min)
+        status = "sedang di dalam" if session is not None else "di luar"
+        alert = "ON" if self.cfg.trading_hours_alert else "OFF"
+        lines = [
+            "\U0001F552 <b>Jam Trading</b>",
+            f"Window: {self.cfg.trading_hours_start}-{self.cfg.trading_hours_end} NY ({status})",
+            f"Alert: {alert}",
+        ]
+        return "\n".join(lines)
+
+    def set_trading(self, arg):
+        text = (arg or "").strip()
+        if not text:
+            return "Format: /settrading 19:00 22:00  (atau /settrading 19:00-22:00)"
+        if "-" in text and " " not in text:
+            parts = text.split("-", 1)
+        else:
+            parts = text.split()
+        if len(parts) < 2:
+            return "Format: /settrading 19:00 22:00"
+        start, end = parts[0], parts[1]
+        try:
+            _hhmm_to_minutes(start)
+            _hhmm_to_minutes(end)
+        except Exception:
+            return "Jam tidak valid. Contoh: /settrading 19:00 22:00"
+        self.cfg.trading_hours_start = start
+        self.cfg.trading_hours_end = end
+        self._save_trading_hours()
+        return (f"Jam trading diset: <b>{start}-{end}</b> NY\n"
+                f"Tersimpan di state.")
 
     def watchlist_text(self):
         if not self.cfg.pairs:
@@ -552,6 +631,7 @@ class TelegramControl:
         lines.extend([
             f"Timeframe: {self.cfg.timeframe}",
             f"No Trading Zone: {self.cfg.zone_start}-{self.cfg.zone_end} NY ({zone_now})",
+            f"Jam Trading: {self.cfg.trading_hours_start}-{self.cfg.trading_hours_end} NY",
             f"Watchlist ({len(self.cfg.pairs)}): {', '.join(self.cfg.pairs) or '-'}",
         ])
         return "\n".join(lines)
@@ -566,6 +646,8 @@ class TelegramControl:
             "/watchlist - lihat daftar pair",
             "/add EUR/USD - tambah pair",
             "/remove EUR/USD - hapus pair",
+            "/trading - lihat jam trading",
+            "/settrading 19:00 22:00 - set jam trading",
         ]
         return "\n".join(lines)
 
@@ -806,6 +888,71 @@ def check_once(source, cfg: Config, telegram, state: State, warmup: bool, dry_ru
                 LOG.info("Alert No Trading Zone terkirim")
                 sent += 1
 
+    # Trading hours alert (start + end), sekali per sesi.
+    if cfg.trading_hours_alert:
+        th_start = _hhmm_to_minutes(cfg.trading_hours_start)
+        th_end = _hhmm_to_minutes(cfg.trading_hours_end)
+        th_session_now = _zone_session(now_ny, th_start, th_end)
+        saved_session = state.get(KEY_TRADING_HOURS_SESSION)
+        ended = bool(state.get(KEY_TRADING_HOURS_ENDED))
+        if th_session_now is not None:
+            if saved_session != th_session_now:
+                if warmup:
+                    state.set(KEY_TRADING_HOURS_SESSION, th_session_now)
+                    state.set(KEY_TRADING_HOURS_ENDED, False)
+                    LOG.info("Sedang di jam trading; alert mulai tidak dikirim saat warm-up")
+                elif not enabled:
+                    state.set(KEY_TRADING_HOURS_SESSION, th_session_now)
+                    state.set(KEY_TRADING_HOURS_ENDED, False)
+                    LOG.info("Masuk jam trading, tapi bot OFF; alert tidak dikirim")
+                elif dry_run:
+                    state.set(KEY_TRADING_HOURS_SESSION, th_session_now)
+                    state.set(KEY_TRADING_HOURS_ENDED, False)
+                    LOG.info("DRY RUN trading hours start:\n%s", format_trading_hours_start(cfg, now))
+                    sent += 1
+                else:
+                    try:
+                        telegram.send(format_trading_hours_start(cfg, now))
+                    except Exception as exc:
+                        LOG.error("Gagal kirim alert jam trading mulai: %s", exc)
+                    else:
+                        state.set(KEY_TRADING_HOURS_SESSION, th_session_now)
+                        state.set(KEY_TRADING_HOURS_ENDED, False)
+                        LOG.info("Alert jam trading mulai terkirim")
+                        sent += 1
+        else:
+            # Outside window: send end alert once if a session was entered and not ended.
+            if saved_session is not None and not ended:
+                # Guard against stale state from long ago.
+                try:
+                    session_date = datetime.fromisoformat(saved_session).date()
+                    if (now_ny.date() - session_date).days <= 2:
+                        stale = False
+                    else:
+                        stale = True
+                except Exception:
+                    stale = False
+                if not stale:
+                    if warmup:
+                        state.set(KEY_TRADING_HOURS_ENDED, True)
+                        LOG.info("Di luar jam trading; alert selesai tidak dikirim saat warm-up")
+                    elif not enabled:
+                        state.set(KEY_TRADING_HOURS_ENDED, True)
+                        LOG.info("Di luar jam trading, tapi bot OFF; alert selesai tidak dikirim")
+                    elif dry_run:
+                        state.set(KEY_TRADING_HOURS_ENDED, True)
+                        LOG.info("DRY RUN trading hours end:\n%s", format_trading_hours_end(cfg, now))
+                        sent += 1
+                    else:
+                        try:
+                            telegram.send(format_trading_hours_end(cfg, now))
+                        except Exception as exc:
+                            LOG.error("Gagal kirim alert jam trading selesai: %s", exc)
+                        else:
+                            state.set(KEY_TRADING_HOURS_ENDED, True)
+                            LOG.info("Alert jam trading selesai terkirim")
+                            sent += 1
+
     for pair in cfg.pairs:
         key = f"{cfg.source}:{pair}:{cfg.timeframe}"
         try:
@@ -896,15 +1043,22 @@ def run(source=None, env_file=".env", default_state="state.json", bot_name="No-W
             if pair and pair not in cfg.pairs:
                 cfg.pairs.append(pair)
         LOG.info("Watchlist dari file state dipakai (%d pair)", len(cfg.pairs))
+    saved_trading = state.get(KEY_TRADING_HOURS)
+    if isinstance(saved_trading, dict):
+        if isinstance(saved_trading.get("start"), str) and saved_trading["start"].strip():
+            cfg.trading_hours_start = saved_trading["start"].strip()
+        if isinstance(saved_trading.get("end"), str) and saved_trading["end"].strip():
+            cfg.trading_hours_end = saved_trading["end"].strip()
+        LOG.info("Jam trading dari state dipakai (%s-%s)", cfg.trading_hours_start, cfg.trading_hours_end)
 
     source_obj = make_source(cfg, state)
     control = None
     if telegram is not None:
         control = TelegramControl(cfg, state, telegram, source_obj, bot_name)
 
-    LOG.info("%s mulai: source=%s timeframe=%s pairs=%d enabled=%s skip_zone=%s state=%s",
+    LOG.info("%s mulai: source=%s timeframe=%s pairs=%d enabled=%s skip_zone=%s trading=%s-%s state=%s",
              bot_name, cfg.source, cfg.timeframe, len(cfg.pairs), state.is_enabled(),
-             cfg.skip_no_trade_zone, cfg.state_file)
+             cfg.skip_no_trade_zone, cfg.trading_hours_start, cfg.trading_hours_end, cfg.state_file)
 
     warmup = True
     last_check = 0.0

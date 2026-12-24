@@ -10,6 +10,7 @@ Jalan di cloud gratis EthioDeploy: Background Worker tidak tidur, tanpa kartu kr
 - Hanya candle yang sudah close yang dicek. Timeframe default `M15`.
 - No Trading Zone: 15:00-19:00 New York. Sinyal di dalam zona dilewati (`SKIP_NO_TRADE_ZONE=true`).
 - Saat masuk No Trading Zone, bot yang ON mengirim alert sekali per hari.
+- Jam Trading: window yang bisa diset (default 19:00-22:00 New York). Bot mengirim alert saat jam trading mulai dan saat selesai, sekali per sesi. Set via env `TRADING_HOURS_START`/`TRADING_HOURS_END` atau perintah Telegram `/settrading 19:00 22:00`.
 - Toleransi wick: `WICK_TOLERANCE_PIPS=0` artinya `open` harus sama persis dengan `low`/`high`.
 
 ## Perintah Telegram
@@ -22,6 +23,8 @@ Kirim ke chat bot. Hanya diterima dari `TELEGRAM_CHAT_ID`.
 - `/watchlist` - lihat daftar pair.
 - `/add EUR/USD` - tambah pair ke watchlist.
 - `/remove EUR/USD` - hapus pair dari watchlist.
+- `/trading` - lihat jam trading.
+- `/settrading 19:00 22:00` - set jam trading.
 - `/help` - daftar perintah.
 
 Watchlist awal diambil dari `PAIRS` di env. Setelah diubah lewat Telegram, watchlist disimpan di database dan dipakai saat bot start.
@@ -47,6 +50,9 @@ Watchlist awal diambil dari `PAIRS` di env. Setelah diubah lewat Telegram, watch
    - `SKIP_NO_TRADE_ZONE` = `true`
    - `NO_TRADE_ZONE_START` = `15:00`
    - `NO_TRADE_ZONE_END` = `19:00`
+   - `TRADING_HOURS_ALERT` = `true`
+   - `TRADING_HOURS_START` = `19:00`
+   - `TRADING_HOURS_END` = `22:00`
    - `POLL_SECONDS` = `20`
    - `PAIRS` = opsional, contoh `CAD/JPY,USD/CHF,USD/JPY,AUD/USD,GBP/USD`
 9. Klik **Deploy**. Cek log: harus ada `Cloud Bot mulai` dan `State disimpan di database`.
