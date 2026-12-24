@@ -25,6 +25,8 @@ Kirim ke chat bot. Hanya diterima dari `TELEGRAM_CHAT_ID`.
 - `/remove EUR/USD` - hapus pair dari watchlist.
 - `/trading` - lihat jam trading.
 - `/settrading 19:00 22:00` - set jam trading.
+- `/mode` - lihat mode sinyal (24h atau trading hours).
+- `/setmode 24h` / `/setmode trading` - set mode sinyal.
 - `/help` - daftar perintah.
 
 Watchlist awal diambil dari `PAIRS` di env. Setelah diubah lewat Telegram, watchlist disimpan di database dan dipakai saat bot start.
@@ -53,6 +55,7 @@ Watchlist awal diambil dari `PAIRS` di env. Setelah diubah lewat Telegram, watch
    - `TRADING_HOURS_ALERT` = `true`
    - `TRADING_HOURS_START` = `19:00`
    - `TRADING_HOURS_END` = `22:00`
+   - `SIGNALS_MODE` = `24h` (atau `trading_hours`)
    - `POLL_SECONDS` = `20`
    - `PAIRS` = opsional, contoh `CAD/JPY,USD/CHF,USD/JPY,AUD/USD,GBP/USD`
 9. Klik **Deploy**. Cek log: harus ada `Cloud Bot mulai` dan `State disimpan di database`.

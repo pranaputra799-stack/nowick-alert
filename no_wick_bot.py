@@ -43,6 +43,7 @@ KEY_TRADING_HOURS_ALERT_DATE = "_trading_hours_alert_date"
 KEY_TRADING_HOURS_SESSION = "_trading_hours_session"
 KEY_TRADING_HOURS_ENDED = "_trading_hours_ended"
 KEY_TRADING_HOURS = "_trading_hours"
+KEY_SIGNALS_MODE = "_signals_mode"
 KEY_WATCHLIST = "_watchlist"
 KEY_MT5_OFFSET_HOURS = "_mt5_server_offset_hours"
 
@@ -67,6 +68,7 @@ class Config:
     trading_hours_start: str
     trading_hours_end: str
     trading_hours_alert: bool
+    signals_mode: str
     wick_tolerance_pips: float
     sl_pips: float
     poll_seconds: float
@@ -143,6 +145,9 @@ def load_config(args) -> Config:
     else:
         pairs = list(DEFAULT_PAIRS)
 
+    signals_mode = (_env("SIGNALS_MODE", "24h") or "24h").lower()
+    if signals_mode not in ("24h", "trading_hours"):
+        signals_mode = "24h"
     return Config(
         telegram_token=_env("TELEGRAM_BOT_TOKEN", ""),
         telegram_chat_id=_env("TELEGRAM_CHAT_ID", ""),
@@ -158,6 +163,7 @@ def load_config(args) -> Config:
         trading_hours_start=_env("TRADING_HOURS_START", "19:00"),
         trading_hours_end=_env("TRADING_HOURS_END", "22:00"),
         trading_hours_alert=_env_bool("TRADING_HOURS_ALERT", True),
+        signals_mode=signals_mode,
         wick_tolerance_pips=_env_float("WICK_TOLERANCE_PIPS", 0.1),
         sl_pips=_env_float("SL_PIPS", 30.6),
         poll_seconds=_env_float("POLL_SECONDS", 20.0),
@@ -560,6 +566,10 @@ class TelegramControl:
             return self.trading_text()
         if command in ("settrading", "settradinghours"):
             return self.set_trading(arg)
+        if command == "mode":
+            return self.mode_text()
+        if command in ("setmode",):
+            return self.set_mode(arg)
         if command in ("help", "start"):
             return self.help_text()
         return "Perintah tidak dikenal. Ketik /help."
@@ -609,6 +619,29 @@ class TelegramControl:
         return (f"Jam trading diset: <b>{start}-{end}</b> NY\n"
                 f"Tersimpan di state.")
 
+    def _save_signals_mode(self):
+        self.state.set(KEY_SIGNALS_MODE, self.cfg.signals_mode)
+        self.state.save()
+
+    def mode_text(self):
+        desc = "24 jam (semua jam, kecuali No Trading Zone)" if self.cfg.signals_mode == "24h" else "hanya jam trading"
+        return ("\U0001F501 <b>Mode Sinyal</b>\n"
+                f"Mode: <b>{self.cfg.signals_mode}</b> ({desc})\n"
+                f"Jam trading: {self.cfg.trading_hours_start}-{self.cfg.trading_hours_end} NY")
+
+    def set_mode(self, arg):
+        mode = (arg or "").strip().lower()
+        if mode in ("24", "24h", "24jam", "all"):
+            mode = "24h"
+        elif mode in ("trading", "tradinghours", "jam", "th"):
+            mode = "trading_hours"
+        if mode not in ("24h", "trading_hours"):
+            return "Format: /setmode 24h  atau  /setmode trading"
+        self.cfg.signals_mode = mode
+        self._save_signals_mode()
+        desc = "24 jam" if mode == "24h" else "hanya jam trading"
+        return f"Mode sinyal diset: <b>{mode}</b> ({desc}). Tersimpan di state."
+
     def watchlist_text(self):
         if not self.cfg.pairs:
             return "Watchlist kosong. Tambah dengan /add PAIR."
@@ -632,6 +665,7 @@ class TelegramControl:
             f"Timeframe: {self.cfg.timeframe}",
             f"No Trading Zone: {self.cfg.zone_start}-{self.cfg.zone_end} NY ({zone_now})",
             f"Jam Trading: {self.cfg.trading_hours_start}-{self.cfg.trading_hours_end} NY",
+            f"Mode Sinyal: {self.cfg.signals_mode}",
             f"Watchlist ({len(self.cfg.pairs)}): {', '.join(self.cfg.pairs) or '-'}",
         ])
         return "\n".join(lines)
@@ -648,6 +682,8 @@ class TelegramControl:
             "/remove EUR/USD - hapus pair",
             "/trading - lihat jam trading",
             "/settrading 19:00 22:00 - set jam trading",
+            "/mode - lihat mode sinyal",
+            "/setmode 24h|trading - set mode sinyal",
         ]
         return "\n".join(lines)
 
@@ -979,6 +1015,13 @@ def check_once(source, cfg: Config, telegram, state: State, warmup: bool, dry_ru
             LOG.info("%s: candle di dalam No Trading Zone %s-%s NY, dilewati", pair, cfg.zone_start, cfg.zone_end)
             continue
 
+        if cfg.signals_mode == "trading_hours":
+            th_start = _hhmm_to_minutes(cfg.trading_hours_start)
+            th_end = _hhmm_to_minutes(cfg.trading_hours_end)
+            if _zone_session(now_ny, th_start, th_end) is None:
+                LOG.info("%s: di luar jam trading %s-%s NY, sinyal dilewati (mode trading hours)", pair, cfg.trading_hours_start, cfg.trading_hours_end)
+                continue
+
         pip = pip_size(pair)
         signal = detect_signal(candle, cfg.wick_tolerance_pips * pip)
         if signal is None:
@@ -1050,15 +1093,19 @@ def run(source=None, env_file=".env", default_state="state.json", bot_name="No-W
         if isinstance(saved_trading.get("end"), str) and saved_trading["end"].strip():
             cfg.trading_hours_end = saved_trading["end"].strip()
         LOG.info("Jam trading dari state dipakai (%s-%s)", cfg.trading_hours_start, cfg.trading_hours_end)
+    saved_mode = state.get(KEY_SIGNALS_MODE)
+    if isinstance(saved_mode, str) and saved_mode in ("24h", "trading_hours"):
+        cfg.signals_mode = saved_mode
+        LOG.info("Mode sinyal dari state dipakai (%s)", cfg.signals_mode)
 
     source_obj = make_source(cfg, state)
     control = None
     if telegram is not None:
         control = TelegramControl(cfg, state, telegram, source_obj, bot_name)
 
-    LOG.info("%s mulai: source=%s timeframe=%s pairs=%d enabled=%s skip_zone=%s trading=%s-%s state=%s",
+    LOG.info("%s mulai: source=%s timeframe=%s pairs=%d enabled=%s skip_zone=%s trading=%s-%s mode=%s state=%s",
              bot_name, cfg.source, cfg.timeframe, len(cfg.pairs), state.is_enabled(),
-             cfg.skip_no_trade_zone, cfg.trading_hours_start, cfg.trading_hours_end, cfg.state_file)
+             cfg.skip_no_trade_zone, cfg.trading_hours_start, cfg.trading_hours_end, cfg.signals_mode, cfg.state_file)
 
     warmup = True
     last_check = 0.0
