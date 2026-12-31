@@ -13,9 +13,19 @@ Jalan di cloud gratis EthioDeploy: Background Worker tidak tidur, tanpa kartu kr
 - Jam Trading: window yang bisa diset, default 19:00-22:00 WIB. Zona waktu jam trading bisa WIB atau NY (env `TRADING_HOURS_TZ`, default `WIB`). Bot mengirim alert saat jam trading mulai dan saat selesai, sekali per sesi. Set via env `TRADING_HOURS_START`/`TRADING_HOURS_END` atau perintah Telegram `/settrading 19:00 22:00 WIB` (atau `/settrading 19:00 22:00 NY`).
 - Toleransi wick: `WICK_TOLERANCE_PIPS=0` artinya `open` harus sama persis dengan `low`/`high`.
 
+## Multi-pengguna (1 bot untuk beberapa orang)
+
+Satu bot Telegram bisa dipakai beberapa chat. Tiap pengguna punya setting sendiri: ON/OFF, watchlist, jam trading, dan mode sinyal. Data candle diambil sekali per siklus untuk semua pengguna, jadi pemakaian OANDA tidak bertambah walau pengguna banyak.
+
+- Pengguna baru cukup kirim `/start` ke bot. Bot mencatat chat id-nya dan memberi setting default dari env.
+- `TELEGRAM_CHAT_ID` adalah pemilik (owner). Setting lama (jika ada) dipindah ke owner sekali saat start.
+- Isi `ALLOWED_CHAT_IDS` (pisah koma) untuk membatasi hanya chat tertentu yang boleh memakai bot. Kosong = siapa saja yang tahu nama bot bisa `/start`.
+- Semua state pengguna disimpan di state yang sama (Postgres `bot_state` atau file state), dengan prefix `u:<chat_id>:`.
+- State pengguna tidak bisa dipakai bersama dengan bot lain. Satu database untuk satu bot.
+
 ## Perintah Telegram
 
-Kirim ke chat bot. Hanya diterima dari `TELEGRAM_CHAT_ID`.
+Kirim ke chat bot. Semua perintah hanya berlaku untuk chat pengirim.
 
 - `/on` - aktifkan alert.
 - `/off` - matikan alert. Bot tetap membaca candle, jadi saat `/on` tidak ada alert lama.
@@ -43,7 +53,8 @@ Watchlist awal diambil dari `PAIRS` di env. Setelah diubah lewat Telegram, watch
 7. Buka tab **Addons**, tambah **Postgres**. `DATABASE_URL` terisi otomatis ke project.
 8. Buka tab **Environment Variables**, isi:
    - `TELEGRAM_BOT_TOKEN` = token bot Telegram cloud
-   - `TELEGRAM_CHAT_ID` = chat id Anda
+   - `TELEGRAM_CHAT_ID` = chat id Anda (owner)
+   - `ALLOWED_CHAT_IDS` = opsional, daftar chat id yang boleh memakai bot, pisah koma. Kosong = siapa saja bisa `/start`.
    - `OANDA_API_TOKEN` = token OANDA
    - `OANDA_ENV` = `practice` (atau `live`)
    - `TIMEFRAME` = `M15`

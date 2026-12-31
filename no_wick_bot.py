@@ -20,7 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -46,6 +46,7 @@ KEY_TRADING_HOURS = "_trading_hours"
 KEY_SIGNALS_MODE = "_signals_mode"
 KEY_WATCHLIST = "_watchlist"
 KEY_MT5_OFFSET_HOURS = "_mt5_server_offset_hours"
+KEY_USERS = "_users"
 
 
 # ---------------------------------------------------------------------------
@@ -56,6 +57,7 @@ KEY_MT5_OFFSET_HOURS = "_mt5_server_offset_hours"
 class Config:
     telegram_token: str
     telegram_chat_id: str
+    allowed_chat_ids: list
     source: str
     timeframe: str
     pairs: list
@@ -152,6 +154,7 @@ def load_config(args) -> Config:
     return Config(
         telegram_token=_env("TELEGRAM_BOT_TOKEN", ""),
         telegram_chat_id=_env("TELEGRAM_CHAT_ID", ""),
+        allowed_chat_ids=[c.strip() for c in (_env("ALLOWED_CHAT_IDS", "") or "").split(",") if c.strip()],
         source=source,
         timeframe=timeframe,
         pairs=pairs,
@@ -286,9 +289,9 @@ class Telegram:
         self.url = f"https://api.telegram.org/bot{token}/sendMessage"
         self.chat_id = chat_id
 
-    def send(self, text: str):
+    def send(self, text: str, chat_id=None):
         result = http_json(self.url, {
-            "chat_id": self.chat_id,
+            "chat_id": chat_id or self.chat_id,
             "text": text,
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
@@ -484,17 +487,137 @@ class PostgresState(State):
         self.dirty = False
 
 
+class UserState:
+    """State milik satu pengguna, disimpan dengan prefix chat id di state bersama."""
+
+    def __init__(self, root: State, chat_id):
+        self.root = root
+        self.chat_id = str(chat_id)
+        self.prefix = f"u:{self.chat_id}:"
+
+    def get(self, key):
+        return self.root.get(self.prefix + key)
+
+    def set(self, key, value):
+        self.root.set(self.prefix + key, value)
+
+    def is_enabled(self) -> bool:
+        value = self.get(KEY_ENABLED)
+        return True if value is None else bool(value)
+
+    def set_enabled(self, enabled: bool):
+        self.set(KEY_ENABLED, bool(enabled))
+
+    def save(self):
+        self.root.save()
+
+
+def load_user_ids(state: State):
+    raw = state.get(KEY_USERS)
+    if not isinstance(raw, list):
+        return []
+    ids = []
+    for item in raw:
+        chat_id = str(item)
+        if chat_id and chat_id not in ids:
+            ids.append(chat_id)
+    return ids
+
+
+def register_user(state: State, chat_id, cfg: Config) -> UserState:
+    chat_id = str(chat_id)
+    ids = load_user_ids(state)
+    us = UserState(state, chat_id)
+    if chat_id not in ids:
+        ids.append(chat_id)
+        state.set(KEY_USERS, ids)
+    if us.get(KEY_WATCHLIST) is None:
+        us.set(KEY_WATCHLIST, list(cfg.pairs))
+    if not isinstance(us.get(KEY_TRADING_HOURS), dict):
+        us.set(KEY_TRADING_HOURS, {
+            "start": cfg.trading_hours_start,
+            "end": cfg.trading_hours_end,
+            "tz": normalize_hours_tz(cfg.trading_hours_tz),
+        })
+    if us.get(KEY_SIGNALS_MODE) not in ("24h", "trading_hours"):
+        us.set(KEY_SIGNALS_MODE, cfg.signals_mode)
+    if us.get(KEY_ENABLED) is None:
+        us.set(KEY_ENABLED, True)
+    state.save()
+    return us
+
+
+def build_user_cfg(cfg: Config, us: UserState) -> Config:
+    saved = us.get(KEY_WATCHLIST)
+    if isinstance(saved, list):
+        pairs = []
+        for item in saved:
+            pair = normalize_pair(item) if isinstance(item, str) else None
+            if pair and pair not in pairs:
+                pairs.append(pair)
+    else:
+        pairs = list(cfg.pairs)
+    start, end, tz_label = cfg.trading_hours_start, cfg.trading_hours_end, cfg.trading_hours_tz
+    trading = us.get(KEY_TRADING_HOURS)
+    if isinstance(trading, dict):
+        if isinstance(trading.get("start"), str) and trading["start"].strip():
+            start = trading["start"].strip()
+        if isinstance(trading.get("end"), str) and trading["end"].strip():
+            end = trading["end"].strip()
+        if isinstance(trading.get("tz"), str) and trading["tz"].strip():
+            tz_label = normalize_hours_tz(trading["tz"], tz_label)
+    mode = us.get(KEY_SIGNALS_MODE)
+    if mode not in ("24h", "trading_hours"):
+        mode = cfg.signals_mode
+    return replace(cfg, pairs=pairs, trading_hours_start=start, trading_hours_end=end,
+                   trading_hours_tz=tz_label, signals_mode=mode)
+
+
+class ChatTelegram:
+    """Pengirim ke satu chat pengguna."""
+
+    def __init__(self, telegram: "Telegram", chat_id):
+        self.telegram = telegram
+        self.chat_id = str(chat_id)
+
+    def send(self, text: str):
+        self.telegram.send(text, chat_id=self.chat_id)
+
+
+class CachedSource:
+    """Cache candle per loop supaya data tidak diambil ulang untuk tiap pengguna."""
+
+    def __init__(self, source):
+        self.source = source
+        self.cache = {}
+
+    def fetch_closed(self, pair, timeframe):
+        key = (pair, timeframe)
+        if key not in self.cache:
+            self.cache[key] = self.source.fetch_closed(pair, timeframe)
+        return self.cache[key]
+
+    def label(self):
+        return self.source.label()
+
+    def __getattr__(self, name):
+        return getattr(self.source, name)
+
+
 class TelegramControl:
     """Baca perintah /on, /off, /watchlist, /add, /remove dari Telegram."""
 
     def __init__(self, cfg: Config, state: State, telegram: Telegram, source, bot_name: str):
         self.cfg = cfg
+        self.base_cfg = cfg
         self.state = state
+        self.root_state = state
         self.telegram = telegram
         self.source = source
         self.bot_name = bot_name
         self.url = f"https://api.telegram.org/bot{cfg.telegram_token}/getUpdates"
         self.offset = None
+        self.reply_chat_id = None
         self._last_error_log = 0.0
 
     def poll(self):
@@ -532,7 +655,7 @@ class TelegramControl:
                 continue
             if reply:
                 try:
-                    self.telegram.send(reply)
+                    self.telegram.send(reply, chat_id=self.reply_chat_id)
                 except Exception as exc:
                     LOG.error("Gagal kirim balasan Telegram: %s", exc)
 
@@ -541,16 +664,30 @@ class TelegramControl:
         if not isinstance(message, dict):
             return None
         chat = message.get("chat") or {}
-        if str(chat.get("id", "")) != str(self.cfg.telegram_chat_id):
-            LOG.warning("Perintah dari chat %s diabaikan (bukan TELEGRAM_CHAT_ID)", chat.get("id"))
+        chat_id = str(chat.get("id", ""))
+        if not chat_id:
+            return None
+        allowed = [str(x) for x in self.base_cfg.allowed_chat_ids]
+        if allowed and chat_id not in allowed:
+            LOG.warning("Chat %s ditolak (tidak ada di ALLOWED_CHAT_IDS)", chat_id)
             return None
         text = (message.get("text") or "").strip()
         if not text.startswith("/"):
             return None
+        self.reply_chat_id = chat_id
+        known = chat_id in load_user_ids(self.root_state)
+        us = register_user(self.root_state, chat_id, self.base_cfg)
+        if not known:
+            LOG.info("Pengguna baru terdaftar: chat %s", chat_id)
         parts = text.split()
         command = parts[0][1:].split("@", 1)[0].lower()
         arg = parts[1] if len(parts) > 1 else ""
-        return self.handle_command(command, arg)
+        user_cfg = build_user_cfg(self.base_cfg, us)
+        self.cfg, self.state = user_cfg, us
+        try:
+            return self.handle_command(command, arg)
+        finally:
+            self.cfg, self.state = self.base_cfg, self.root_state
 
     def handle_command(self, command, arg):
         if command == "on":
@@ -712,6 +849,7 @@ class TelegramControl:
     def help_text(self):
         lines = [
             f"\U0001F916 <b>{self.bot_name}</b>",
+            "Bot ini bisa dipakai beberapa orang. Setting kamu tersimpan per chat.",
             "Perintah:",
             "/on - aktifkan alert",
             "/off - matikan alert",
@@ -934,7 +1072,7 @@ def make_source(cfg: Config, state: State = None):
 # Bot loop
 # ---------------------------------------------------------------------------
 
-def check_once(source, cfg: Config, telegram, state: State, warmup: bool, dry_run: bool, enabled: bool = True) -> int:
+def _check_user(source, cfg: Config, telegram, state, warmup: bool, dry_run: bool, enabled: bool = True) -> int:
     now = time.time()
     zone_start = _hhmm_to_minutes(cfg.zone_start)
     zone_end = _hhmm_to_minutes(cfg.zone_end)
@@ -1084,6 +1222,20 @@ def check_once(source, cfg: Config, telegram, state: State, warmup: bool, dry_ru
     return sent
 
 
+def check_once(source, cfg: Config, telegram, state: State, warmup: bool, dry_run: bool, enabled: bool = True, users=None) -> int:
+    chat_ids = [str(c) for c in users] if users is not None else load_user_ids(state)
+    if not chat_ids:
+        return _check_user(source, cfg, telegram, state, warmup, dry_run, enabled)
+    total = 0
+    cached = CachedSource(source)
+    for chat_id in chat_ids:
+        us = UserState(state, chat_id)
+        user_cfg = build_user_cfg(cfg, us)
+        sender = ChatTelegram(telegram, chat_id) if telegram is not None else None
+        total += _check_user(cached, user_cfg, sender, us, warmup, dry_run, us.is_enabled())
+    return total
+
+
 def run(source=None, env_file=".env", default_state="state.json", bot_name="No-Wick Bot"):
     parser = argparse.ArgumentParser(description=f"{bot_name}: No-Wick Telegram alert")
     parser.add_argument("--source", choices=["mt5", "oanda"], default=source, help="timpa sumber data")
@@ -1115,36 +1267,27 @@ def run(source=None, env_file=".env", default_state="state.json", bot_name="No-W
         LOG.info("State disimpan di database (%s)", cfg.source)
     else:
         state = State(cfg.state_file)
-    saved_watchlist = state.get(KEY_WATCHLIST)
-    if isinstance(saved_watchlist, list):
-        cfg.pairs = []
-        for item in saved_watchlist:
-            pair = normalize_pair(item) if isinstance(item, str) else None
-            if pair and pair not in cfg.pairs:
-                cfg.pairs.append(pair)
-        LOG.info("Watchlist dari file state dipakai (%d pair)", len(cfg.pairs))
-    saved_trading = state.get(KEY_TRADING_HOURS)
-    if isinstance(saved_trading, dict):
-        if isinstance(saved_trading.get("start"), str) and saved_trading["start"].strip():
-            cfg.trading_hours_start = saved_trading["start"].strip()
-        if isinstance(saved_trading.get("end"), str) and saved_trading["end"].strip():
-            cfg.trading_hours_end = saved_trading["end"].strip()
-        if isinstance(saved_trading.get("tz"), str) and saved_trading["tz"].strip():
-            cfg.trading_hours_tz = normalize_hours_tz(saved_trading["tz"], cfg.trading_hours_tz)
-        LOG.info("Jam trading dari state dipakai (%s-%s %s)", cfg.trading_hours_start, cfg.trading_hours_end, cfg.trading_hours_tz)
-    saved_mode = state.get(KEY_SIGNALS_MODE)
-    if isinstance(saved_mode, str) and saved_mode in ("24h", "trading_hours"):
-        cfg.signals_mode = saved_mode
-        LOG.info("Mode sinyal dari state dipakai (%s)", cfg.signals_mode)
+    owner = str(cfg.telegram_chat_id)
+    if owner and owner not in load_user_ids(state):
+        # Pengguna pertama (owner) mewarisi setting global lama, sekali saja.
+        us_owner = UserState(state, owner)
+        for key, value in list(state.data.items()):
+            if key in (KEY_USERS, KEY_MT5_OFFSET_HOURS) or key.startswith("u:"):
+                continue
+            if us_owner.get(key) is None:
+                us_owner.set(key, value)
+        register_user(state, owner, cfg)
+        LOG.info("Owner chat %s didaftarkan dari setting lama", owner)
+    user_ids = load_user_ids(state)
 
     source_obj = make_source(cfg, state)
     control = None
     if telegram is not None:
         control = TelegramControl(cfg, state, telegram, source_obj, bot_name)
 
-    LOG.info("%s mulai: source=%s timeframe=%s pairs=%d enabled=%s skip_zone=%s trading=%s-%s %s mode=%s state=%s",
-             bot_name, cfg.source, cfg.timeframe, len(cfg.pairs), state.is_enabled(),
-             cfg.skip_no_trade_zone, cfg.trading_hours_start, cfg.trading_hours_end, cfg.trading_hours_tz, cfg.signals_mode, cfg.state_file)
+    LOG.info("%s mulai: source=%s timeframe=%s pairs=%d users=%d skip_zone=%s state=%s",
+             bot_name, cfg.source, cfg.timeframe, len(cfg.pairs), len(user_ids),
+             cfg.skip_no_trade_zone, cfg.state_file)
 
     warmup = True
     last_check = 0.0
